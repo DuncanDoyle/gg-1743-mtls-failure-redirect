@@ -46,7 +46,10 @@ To be usable, E needs session resumption disabled on the listener: `disable_stat
 2. **ListenerPolicy** ([policies/option-a/strict-optional-client-cert-listenerpolicy.yaml](policies/option-a/strict-optional-client-cert-listenerpolicy.yaml)): `clientCertificateValidation.mode: Optional` allows a missing cert and rejects an invalid one during the handshake (Envoy `require_client_certificate: false`, default `VERIFY_TRUST_CHAIN`). The same policy maps the RBAC 403 to a 302 with `?reason=no-cert&option=a`.
 3. **TrafficPolicy** ([policies/option-a/require-client-cert-trafficpolicy.yaml](policies/option-a/require-client-cert-trafficpolicy.yaml)): RBAC only allows `connection.mtls` (cert presented). That survives resumption, unlike `peer_certificate_valid`.
 
-Keep A's listener on a port without `AllowInsecureFallback`, and don't overlap its hostname with wildcard listeners on the same port (see the "Security Note" on `clientCertificateValidation` in the ListenerPolicy CRD).
+Things to keep in mind with A:
+
+- Keep A's listener on a port without `AllowInsecureFallback`, and don't overlap its hostname with wildcard listeners on the same port (see the "Security Note" on `clientCertificateValidation` in the ListenerPolicy CRD).
+- A resumed session carries the original validation forward, also past the cert's expiry or a trust change. This is normal TLS resumption behaviour (nginx and Go do the same). When you remove trust, drain connections and change the TLS context. Envoy 1.39.6 only hashes the *first* CA of the bundle into the session context.
 
 ### B: a portal page probes the mTLS host first (`portal.example.com`, port 80)
 
@@ -54,13 +57,13 @@ Keep A's listener on a port without `AllowInsecureFallback`, and don't overlap i
 |---|---|
 
 1. Users open the portal ([apis/diary/portal.html](apis/diary/portal.html)). Its script calls `https://strict.example.com:9443/mtls-check` with `fetch()` (`mode: "cors"`, `credentials: "include"`, `redirect: "manual"`). With credentials included, the browser sends the client cert.
-2. The `/mtls-check` route ([routes/strict-example-com-httproute.yaml](routes/strict-example-com-httproute.yaml)) has a credentialed CORS filter for the portal origin. The CORS headers are also added to the 302 the gateway sends when there is no cert.
+2. The `/mtls-check` route ([routes/strict-example-com-httproute.yaml](routes/strict-example-com-httproute.yaml)) returns a fixed 204 with no data, behind a credentialed CORS filter for the portal origin. The CORS headers are also added to the 302 the gateway sends when there is no cert.
 3. The portal reads the result:
-   - 200: cert accepted → go to the app.
+   - 204: cert accepted → go to the app.
    - redirect: no cert → diary `?reason=no-cert&option=b`.
-   - network error: the TLS handshake was rejected → diary `?reason=rejected-cert&option=b`.
+   - network error: most likely the TLS handshake was rejected → diary `?reason=rejected-cert&option=b`. `fetch()` can't tell a rejected cert apart from a DNS or network failure.
 
-Direct links to `strict.example.com` still behave like A.
+Direct links to `strict.example.com` still behave like A. The portal and diary run over plain HTTP here to keep the demo small; serve them over HTTPS in production, so nobody on the network can change the portal's script. The portal assumes the strict host is on port 9443, and the CORS filter allows the portal origin on port 80 and 8080 only.
 
 ## Installation
 
@@ -127,15 +130,15 @@ INFO  E5. resumed, valid cert -tls1_2 -no_ticket New, HTTP/1.1 200 | Reused, HTT
 == Option A: strict.example.com (optional client cert, strictly validated; RBAC on connection.mtls)
 PASS  A1. valid client cert              expected 200 , got 200
 PASS  A2. no client cert                 expected 302 http://diary.example.com/?reason=no-cert&option=a, got 302 http://diary.example.com/?reason=no-cert&option=a
-PASS  A3. rogue client cert (rejected)   expected 000 , got 000
-PASS  A3b. expired client cert (rejected) expected 000 , got 000
+PASS  A3. rogue client cert (rejected)   TLS alert: alert unknown ca
+PASS  A3b. expired client cert (rejected) TLS alert: alert certificate expired
 PASS  A4. resumed, valid cert -tls1_3    New, HTTP/1.1 200 | Reused, HTTP/1.1 200
 PASS  A4. resumed, valid cert -tls1_2    New, HTTP/1.1 200 | Reused, HTTP/1.1 200
 PASS  A4. resumed, valid cert -tls1_2 -no_ticket New, HTTP/1.1 200 | Reused, HTTP/1.1 200
 
 == Option B: portal.example.com probes strict.example.com/mtls-check (credentialed CORS)
 PASS  B1. portal page                    served at http://portal.example.com:80/
-PASS  B2. probe, valid cert              200 with credentialed CORS for http://portal.example.com
+PASS  B2. probe, valid cert              204 with credentialed CORS for http://portal.example.com
 ```
 
 ### In a real browser

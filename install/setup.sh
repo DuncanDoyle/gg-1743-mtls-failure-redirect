@@ -6,8 +6,9 @@ DIARY_URL="${DIARY_URL:-http://diary.example.com}"
 
 pushd ..
 
-# Certificates
-if [ ! -f certs/ca.crt ]; then
+# Certificates: (re)generate when missing, or when they predate options A/B (strict.example.com SAN, expired cert).
+if [ ! -f certs/ca.crt ] || [ ! -f certs/expired-client.crt ] \
+    || ! openssl x509 -in certs/server.crt -noout -text | grep -q 'DNS:strict.example.com'; then
   ./install/generate-certs.sh
 fi
 

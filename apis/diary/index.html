@@ -126,6 +126,14 @@
     <p class="sign">— Envoy</p>
   </section>
 
+  <section class="entry" data-reason="probe-failed" hidden>
+    <h1>Dear diary,</h1>
+    <p>the front desk called the strict door, and got an answer</p>
+    <p>nobody expected. Not a yes, not a no.</p>
+    <p>We sent them here to be safe. I'll ask the logs. 📞</p>
+    <p class="sign">— Envoy</p>
+  </section>
+
   <section class="entry" data-reason="none" hidden>
     <h1>Dear diary,</h1>
     <p>nobody got redirected today. Quiet day.</p>
@@ -158,7 +166,7 @@
   // Show the entry for ?reason= and the explanation for ?option=, with safe fallbacks.
   const params = new URLSearchParams(location.search);
   const reason = params.get("reason");
-  const shown = ["no-cert", "invalid-cert", "rejected-cert"].includes(reason) ? reason : "none";
+  const shown = ["no-cert", "invalid-cert", "rejected-cert", "probe-failed"].includes(reason) ? reason : "none";
   const option = ["a", "b", "e"].includes(params.get("option")) ? params.get("option") : "e";
   document.querySelector(`.entry[data-reason="${shown}"]`).hidden = false;
   document.querySelectorAll(".notes ol").forEach((ol) => { ol.hidden = ol.dataset.option !== option; });

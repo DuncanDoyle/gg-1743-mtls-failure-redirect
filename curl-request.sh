@@ -96,8 +96,19 @@ echo
 echo "== Option A: strict.example.com (optional client cert, strictly validated; RBAC on connection.mtls)"
 check "A1. valid client cert" 200 "" -- "${VALID[@]}" "$STRICT_URL/get"
 check "A2. no client cert" 302 "${DIARY_URL}/?reason=no-cert&option=a" -- "$STRICT_URL/get"
-check "A3. rogue client cert (rejected)" 000 "" -- "${ROGUE[@]}" "$STRICT_URL/get"
-check "A3b. expired client cert (rejected)" 000 "" -- "${EXPIRED[@]}" "$STRICT_URL/get"
+# rejected <name> <cert> <key>: the gateway must reject the cert with a TLS alert (not just any connection error).
+rejected() {
+  local name=$1 crt=$2 key=$3 out
+  [ -f "$crt" ] && [ -f "$key" ] || { fail "$name" "missing fixture $crt"; return; }
+  out=$(curl -sv -o /dev/null "${RESOLVE[@]}" --cacert certs/ca.crt --cert "$crt" --key "$key" "$STRICT_URL/get" 2>&1)
+  if grep -qi 'alert' <<< "$out"; then
+    pass "$name" "TLS alert: $(grep -io 'alert [a-z ]*' <<< "$out" | head -1)"
+  else
+    fail "$name" "no TLS alert: $(grep -i -m1 -E 'HTTP/|error' <<< "$out")"
+  fi
+}
+rejected "A3. rogue client cert (rejected)" certs/rogue-client.crt certs/rogue-client.key
+rejected "A3b. expired client cert (rejected)" certs/expired-client.crt certs/expired-client.key
 
 # Resumption must keep working on A: a resumed session with a valid cert still gets a 200.
 if has_openssl; then
@@ -121,9 +132,9 @@ else
   fail "B1. portal page" "not served at http://portal.example.com:${HTTP_PORT}/"
 fi
 headers=$(curl -s -o /dev/null -D - "${RESOLVE[@]}" --cacert certs/ca.crt "${VALID[@]}" -H "Origin: ${PORTAL_ORIGIN}" "$STRICT_URL/mtls-check" | tr -d '\r')
-if grep -q '^HTTP/[0-9.]* 200' <<< "$headers" && grep -qi "^access-control-allow-origin: ${PORTAL_ORIGIN}$" <<< "$headers" \
+if grep -q '^HTTP/[0-9.]* 204' <<< "$headers" && grep -qi "^access-control-allow-origin: ${PORTAL_ORIGIN}$" <<< "$headers" \
     && grep -qi '^access-control-allow-credentials: true' <<< "$headers"; then
-  pass "B2. probe, valid cert" "200 with credentialed CORS for ${PORTAL_ORIGIN}"
+  pass "B2. probe, valid cert" "204 with credentialed CORS for ${PORTAL_ORIGIN}"
 else
   fail "B2. probe, valid cert" "$(head -1 <<< "$headers"), CORS headers: $(grep -i '^access-control' <<< "$headers" | tr '\n' ' ')"
 fi

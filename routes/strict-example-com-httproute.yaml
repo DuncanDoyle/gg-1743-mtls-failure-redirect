@@ -13,7 +13,7 @@ spec:
     - "strict.example.com"
   rules:
     # Option B: probe endpoint the portal page calls with fetch() to test the client cert.
-    # Credentialed CORS, so the browser sends the client cert and the portal can read the result.
+    # Credentialed CORS, so the browser sends the client cert. Returns a fixed 204 and no data.
     - matches:
         - path:
             type: Exact
@@ -30,7 +30,7 @@ spec:
           urlRewrite:
             path:
               type: ReplaceFullPath
-              replaceFullPath: /get
+              replaceFullPath: /status/204
       backendRefs:
         - name: httpbin
           namespace: httpbin

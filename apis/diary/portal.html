@@ -44,7 +44,7 @@
 
   fetch(app + "/mtls-check", { mode: "cors", credentials: "include", redirect: "manual", cache: "no-store" })
     .then((r) => {
-      if (r.ok) {
+      if (r.status === 204) {
         location.replace(app + "/get");                                   // cert accepted
       } else if (r.type === "opaqueredirect" || r.status === 302) {
         location.replace(diary + "/?reason=no-cert&option=b");           // no cert: the gateway redirected
@@ -52,7 +52,8 @@
         location.replace(diary + "/?reason=probe-failed&option=b");
       }
     })
-    // A TLS handshake failure surfaces as a network error: the cert was rejected (or the host is down).
+    // A TLS handshake failure surfaces as a network error. Fetch can't tell it from DNS or network failures,
+    // so "rejected-cert" means "most likely rejected". Serve this page over HTTPS in production.
     .catch(() => location.replace(diary + "/?reason=rejected-cert&option=b"));
 </script>
 </body>

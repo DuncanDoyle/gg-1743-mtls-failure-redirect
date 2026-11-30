@@ -1,6 +1,8 @@
 # Option A: only allows requests on the "strict" listener that presented a client certificate; everything else gets a 403.
 # Checking "presented" is enough here: the listener rejects invalid certs during the handshake (no fallback),
 # so a presented cert is always a validated one, also on resumed TLS sessions.
+# A resumed session carries the original validation forward (past cert expiry or a trust change),
+# so drain connections and rotate the TLS context when you remove trust.
 apiVersion: gateway.kgateway.dev/v1alpha1
 kind: TrafficPolicy
 metadata:

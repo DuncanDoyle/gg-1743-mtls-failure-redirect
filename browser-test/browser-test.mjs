@@ -16,7 +16,10 @@ function report(ok, label, detail, info = false) {
 async function load(page, url, label, expectRedirect, info = false) {
   const resp = await page.goto(url);
   const redirected = page.url().includes("reason=");
-  report(redirected === expectRedirect, label, `${page.url()} (${resp.status()})`, info && expectRedirect);
+  // Both outcomes must be a real page: the app (200) or the diary (200, with its content).
+  const body = await page.content();
+  const ok = redirected === expectRedirect && resp.status() === 200 && (!redirected || body.includes("Dear diary"));
+  report(ok, label, `${page.url()} (${resp.status()})`, info && expectRedirect);
 }
 
 // Open the portal and wait until its probe has sent us somewhere else.
