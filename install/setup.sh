@@ -24,10 +24,14 @@ kubectl -n ingress-gw create configmap client-ca --from-file=ca.crt=certs/ca.crt
 kubectl apply -f gateways/gw-parameters.yaml
 kubectl apply -f gateways/gw.yaml
 
-# Policies first, so the API route is never reachable without the client cert check.
-printf "\nDeploy mTLS failure policies ...\n"
-kubectl apply -f policies/require-valid-client-cert-trafficpolicy.yaml
-sed "s#\${DIARY_URL}#${DIARY_URL}#g" policies/mtls-failure-redirect-listenerpolicy.yaml | kubectl apply -f -
+# Policies first, so the routes are never reachable without the client cert check.
+printf "\nDeploy option E policies (api.example.com) ...\n"
+kubectl apply -f policies/option-e/require-valid-client-cert-trafficpolicy.yaml
+sed "s#\${DIARY_URL}#${DIARY_URL}#g" policies/option-e/mtls-failure-redirect-listenerpolicy.yaml | kubectl apply -f -
+
+printf "\nDeploy option A policies (strict.example.com) ...\n"
+kubectl apply -f policies/option-a/require-client-cert-trafficpolicy.yaml
+sed "s#\${DIARY_URL}#${DIARY_URL}#g" policies/option-a/strict-optional-client-cert-listenerpolicy.yaml | kubectl apply -f -
 
 # Create namespaces if they do not yet exist
 kubectl create namespace httpbin --dry-run=client -o yaml | kubectl apply -f -
@@ -44,16 +48,18 @@ kubectl apply -f apis/httpbin.yaml
 printf "\nDeploy Reference Grants ...\n"
 kubectl apply -f referencegrants/httpbin-ns/default-ns-httproute-service-rg.yaml
 
-# HTTPRoute
-printf "\nDeploy HTTPRoute ...\n"
+# HTTPRoutes
+printf "\nDeploy HTTPRoutes ...\n"
 kubectl apply -f routes/api-example-com-httproute.yaml
+kubectl apply -f routes/strict-example-com-httproute.yaml
 
-# Envoy's diary: the page clients without a valid cert get redirected to.
-printf "\nDeploy the diary page ...\n"
+# Envoy's diary (the redirect target) and the option B portal page, served by the same nginx.
+printf "\nDeploy the diary and portal pages ...\n"
 kubectl create namespace diary --dry-run=client -o yaml | kubectl apply -f -
 kubectl label namespaces diary --overwrite shared-gateway-access="true"
-kubectl -n diary create configmap diary-html --from-file=index.html=apis/diary/index.html --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n diary create configmap diary-html --from-file=index.html=apis/diary/index.html --from-file=portal.html=apis/diary/portal.html --dry-run=client -o yaml | kubectl apply -f -
 kubectl apply -f apis/diary.yaml
 kubectl apply -f routes/diary-example-com-httproute.yaml
+kubectl apply -f routes/portal-example-com-httproute.yaml
 
 popd

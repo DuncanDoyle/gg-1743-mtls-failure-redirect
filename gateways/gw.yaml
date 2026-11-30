@@ -18,11 +18,20 @@ spec:
             - group: ""
               kind: ConfigMap
               name: client-ca
-          # <-- Complete the TLS handshake even when the client cert is missing or invalid,
-          #     so the gateway can still answer with an HTTP redirect.
-          mode: AllowInsecureFallback
+          mode: AllowValidOnly
+      perPort:
+        # Option E: complete the TLS handshake even when the client cert is missing or invalid,
+        # so the gateway can still answer with an HTTP redirect. Scoped to port 443 only.
+        - port: 443
+          tls:
+            validation:
+              caCertificateRefs:
+                - group: ""
+                  kind: ConfigMap
+                  name: client-ca
+              mode: AllowInsecureFallback # <--
   listeners:
-    # mTLS-protected API. Requests without a valid client cert get redirected to the diary.
+    # Option E: api.example.com. Requests without a valid client cert get redirected to the diary.
     - protocol: HTTPS
       port: 443
       name: https
@@ -38,11 +47,38 @@ spec:
           selector:
             matchLabels:
               shared-gateway-access: "true"
-    # Plain HTTP listener for the diary page. No client cert check, so the redirect can't loop.
+    # Options A and B: strict.example.com on its own port, so no fallback mode can apply to it.
+    # The ListenerPolicy in policies/option-a/ makes the client cert optional (but strictly validated).
+    - protocol: HTTPS
+      port: 9443
+      name: strict
+      hostname: strict.example.com
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: api-example-com-tls
+            kind: Secret
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              shared-gateway-access: "true"
+    # Plain HTTP listeners for the diary and the option B portal. No client cert check, so the redirect can't loop.
     - protocol: HTTP
       port: 80
       name: http
       hostname: diary.example.com
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              shared-gateway-access: "true"
+    - protocol: HTTP
+      port: 80
+      name: portal
+      hostname: portal.example.com
       allowedRoutes:
         namespaces:
           from: Selector

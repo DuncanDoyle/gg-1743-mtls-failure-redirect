@@ -1,0 +1,36 @@
+# Option A: on the "strict" listener, the client cert is optional but strictly validated (no AllowInsecureFallback).
+# No cert: the handshake succeeds and the RBAC 403 becomes a 302 to the diary. Invalid cert: the handshake is rejected.
+# ${DIARY_URL} is filled in by install/setup.sh (default: http://diary.example.com).
+apiVersion: gateway.kgateway.dev/v1alpha1
+kind: ListenerPolicy
+metadata:
+  name: strict-optional-client-cert
+  namespace: ingress-gw
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: gw
+      sectionName: strict
+  default:
+    clientCertificateValidation:
+      mode: Optional # <-- allows a missing cert, rejects an invalid one at the handshake
+      caCertificateRefs:
+        - group: ""
+          kind: ConfigMap
+          name: client-ca
+    httpSettings:
+      localReplies:
+        mappers:
+          - filter:
+              andFilter:
+                - statusCodeFilter:
+                    op: EQ
+                    value: 403
+                - celFilter:
+                    match: "!connection.mtls && response.code_details.startsWith('rbac_access_denied')"
+            statusCode: 302
+            headers:
+              set:
+                - name: Location
+                  value: "${DIARY_URL}/?reason=no-cert&option=a"

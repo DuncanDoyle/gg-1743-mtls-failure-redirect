@@ -96,7 +96,7 @@
     <h1>Dear diary,</h1>
     <p>someone showed up at the door today. No certificate.</p>
     <p>Not even a self-signed one. <span class="doodle">😶</span></p>
-    <p>I let them in anyway. <code>AllowInsecureFallback</code>. Don't judge me.</p>
+    <p>I let them in anyway. The certificate is optional. Don't judge me.</p>
     <p>Then RBAC asked: <code>connection.mtls</code>?</p>
     <p class="indent">… <span class="no">false.</span></p>
     <p>So I gave them a 302 and a map to this page.</p>
@@ -115,6 +115,17 @@
     <p class="sign">— Envoy</p>
   </section>
 
+  <section class="entry" data-reason="rejected-cert" hidden>
+    <h1>Dear diary,</h1>
+    <p>someone knocked on the strict door with a certificate</p>
+    <p>from "Totally Legit CA". <span class="doodle">🙄</span></p>
+    <p>No fallback on that door. I slammed it mid-handshake.</p>
+    <p>Browsers can't show a page for that, so the front desk</p>
+    <p>noticed the slam and sent them here instead.</p>
+    <p>Teamwork. ♡</p>
+    <p class="sign">— Envoy</p>
+  </section>
+
   <section class="entry" data-reason="none" hidden>
     <h1>Dear diary,</h1>
     <p>nobody got redirected today. Quiet day.</p>
@@ -124,22 +135,35 @@
 </main>
 
 <aside class="notes">
-  <h2>What actually happened</h2>
-  <ol>
-    <li>The Gateway's frontend TLS validation uses <code>mode: AllowInsecureFallback</code>. The TLS handshake succeeds even without a valid client certificate.</li>
+  <h2>What actually happened (option <span id="option">E</span>)</h2>
+  <ol data-option="e">
+    <li>The Gateway's frontend TLS validation uses <code>mode: AllowInsecureFallback</code> on port 443. The TLS handshake succeeds even without a valid client certificate.</li>
     <li>A TrafficPolicy on the <code>https</code> listener only allows requests where <code>connection.peer_certificate_valid</code> is true. RBAC returns a 403 for the rest.</li>
-    <li>A ListenerPolicy local-reply mapper turns that 403 into a 302 to this page, adding <code>?reason=<span id="reason">…</span></code>.</li>
+    <li>A ListenerPolicy local-reply mapper turns that 403 into a 302 to this page, adding <code>?reason=<span class="reason">…</span></code>.</li>
+  </ol>
+  <ol data-option="a" hidden>
+    <li>A ListenerPolicy makes the client certificate <code>Optional</code> on the <code>strict</code> listener, but still validates it. An invalid certificate fails the TLS handshake.</li>
+    <li>A TrafficPolicy only allows requests where <code>connection.mtls</code> (certificate presented) is true. RBAC returns a 403 for the rest.</li>
+    <li>The same ListenerPolicy turns that 403 into a 302 to this page, adding <code>?reason=<span class="reason">…</span></code>.</li>
+  </ol>
+  <ol data-option="b" hidden>
+    <li>You started at the portal page, which called <code>/mtls-check</code> on the strict host with <code>fetch()</code> before sending you there.</li>
+    <li>The strict host works like option A: no certificate gets a 302, an invalid certificate fails the TLS handshake.</li>
+    <li>The portal saw the result and sent you here with <code>?reason=<span class="reason">…</span></code>.</li>
   </ol>
   <p>Reproducer for <a href="https://github.com/solo-io/gloo-gateway/issues/1743">gloo-gateway#1743</a>.</p>
 </aside>
 
 <script>
-  // Show the entry for ?reason=, falling back to the quiet-day entry.
-  const known = ["no-cert", "invalid-cert"];
-  const reason = new URLSearchParams(location.search).get("reason");
-  const shown = known.includes(reason) ? reason : "none";
+  // Show the entry for ?reason= and the explanation for ?option=, with safe fallbacks.
+  const params = new URLSearchParams(location.search);
+  const reason = params.get("reason");
+  const shown = ["no-cert", "invalid-cert", "rejected-cert"].includes(reason) ? reason : "none";
+  const option = ["a", "b", "e"].includes(params.get("option")) ? params.get("option") : "e";
   document.querySelector(`.entry[data-reason="${shown}"]`).hidden = false;
-  document.getElementById("reason").textContent = shown === "none" ? "…" : shown;
+  document.querySelectorAll(".notes ol").forEach((ol) => { ol.hidden = ol.dataset.option !== option; });
+  document.getElementById("option").textContent = option.toUpperCase();
+  document.querySelectorAll(".reason").forEach((el) => { el.textContent = shown === "none" ? "…" : shown; });
   document.getElementById("date").textContent = new Date().toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric" });
 </script>
 </body>

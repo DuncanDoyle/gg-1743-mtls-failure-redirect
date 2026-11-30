@@ -1,0 +1,19 @@
+# Option A: only allows requests on the "strict" listener that presented a client certificate; everything else gets a 403.
+# Checking "presented" is enough here: the listener rejects invalid certs during the handshake (no fallback),
+# so a presented cert is always a validated one, also on resumed TLS sessions.
+apiVersion: gateway.kgateway.dev/v1alpha1
+kind: TrafficPolicy
+metadata:
+  name: require-client-cert
+  namespace: ingress-gw
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: gw
+      sectionName: strict
+  rbac:
+    action: Allow
+    policy:
+      matchExpressions:
+        - "connection.mtls" # <-- presented, not peer_certificate_valid (which is false on resumed sessions)

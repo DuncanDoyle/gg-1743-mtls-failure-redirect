@@ -1,22 +1,66 @@
 # Redirect to a custom page when mTLS fails (gloo-gateway#1743)
 
-Solo Enterprise for kgateway can redirect clients with a missing or invalid client certificate to a custom page with existing APIs only, similar to nginx's `error_page 495 496`.
+Solo Enterprise for kgateway can send browsers without a usable client certificate to a custom page, similar to nginx's `error_page 495 496`. This reproducer compares the ways to build that with existing APIs, and shows the trade-off that drives the choice: **TLS session resumption**.
 
 Issue: https://github.com/solo-io/gloo-gateway/issues/1743
 
-| No client certificate | Certificate from an untrusted CA |
+## The options
+
+If Envoy rejects a client certificate during the TLS handshake, there is no HTTP connection to send a page on. So either the handshake must succeed for bad certs (and the check moves to HTTP), or something outside the handshake has to notice the failure.
+
+Envoy doesn't re-validate a client certificate when a TLS session is resumed ([envoy#21235](https://github.com/envoyproxy/envoy/issues/21235)). Any design that accepts untrusted certs at the handshake and checks validity at the HTTP layer then sees a resumed session with a **valid** cert as "not validated".
+
+| Option | How | Session resumption | Custom page for | Effort | Implemented here |
+|---|---|---|---|---|---|
+| **A** | Client cert optional but strictly validated; RBAC on "cert presented" | ✅ kept | missing cert (invalid cert: TLS error) | config only | ✅ `strict.example.com` |
+| **B** | A + a portal page that probes the mTLS host before sending users there | ✅ kept | missing cert, and rejected cert when entering via the portal | config + a static page | ✅ `portal.example.com` |
+| **C** | E's fallback mode + an ext-auth service that re-validates the cert chain (XFCC) per request | ✅ kept | missing and invalid cert | a verifier service | ❌ |
+| **D** | Patch Envoy to re-validate the cert on resumed sessions (revives [envoy#28758](https://github.com/envoyproxy/envoy/pull/28758)) | ✅ kept | missing and invalid cert | Envoy change | ❌ |
+| **E** | `AllowInsecureFallback` (accept any cert at the handshake); RBAC on "cert validated" | ❌ must be disabled, which kgateway doesn't expose yet | missing and invalid cert | config only (+ a new kgateway option) | ✅ `api.example.com` |
+| nginx in front | nginx terminates mTLS and serves 495/496 | ✅ kept | missing and invalid cert | extra proxy | ❌ |
+
+What the tests here show:
+
+- **E** works for new connections, but a valid user is redirected as soon as the browser resumes a TLS session (checks E5, browser E3/E4).
+- **A** keeps valid users at 200 on resumed sessions, on all three resumption paths: TLS 1.3 ticket, TLS 1.2 ticket and TLS 1.2 session ID (checks A4, browser A2/A3). This works because on this listener an invalid cert never gets a TLS session. So "presented" can only mean "validated".
+- **Browsers don't send certs that would fail.** Chromium only offers client certs issued by a CA the server asks for, and withholds expired ones. Both the rogue cert and the expired cert from the trusted CA end up as "no certificate" in A, B and E (browser B3/B4). So a browser only hits A's "TLS error" gap with a cert it does send that still fails validation, e.g. a revoked cert. Firefox, Safari and Chrome on macOS were not tested.
+
+## How the implemented options work
+
+### E: accept any cert at the handshake, check validity over HTTP (`api.example.com`, port 443)
+
+| ![E: no certificate](images/diary-no-cert-desktop.png) | ![E: invalid certificate](images/diary-invalid-cert-desktop.png) |
 |---|---|
-| ![no-cert](images/diary-no-cert-desktop.png) | ![invalid-cert](images/diary-invalid-cert-desktop.png) |
 
-## How it works
+1. **Gateway** ([gateways/gw.yaml](gateways/gw.yaml)): `spec.tls.frontend.perPort` sets `mode: AllowInsecureFallback` for port 443 only (Envoy `trust_chain_verification: ACCEPT_UNTRUSTED`). The Gateway reports `InsecureFrontendValidationMode=True`.
+2. **TrafficPolicy** ([policies/option-e/require-valid-client-cert-trafficpolicy.yaml](policies/option-e/require-valid-client-cert-trafficpolicy.yaml)) on the `https` listener: RBAC only allows `connection.peer_certificate_valid` (needs Envoy 1.39 or newer). It uses `Allow`, so it fails closed if the attribute is missing.
+3. **ListenerPolicy** ([policies/option-e/mtls-failure-redirect-listenerpolicy.yaml](policies/option-e/mtls-failure-redirect-listenerpolicy.yaml)): local-reply mappers turn the RBAC 403 into a 302 with `?reason=no-cert` or `?reason=invalid-cert`. They also match `response.code_details`, so they only rewrite RBAC denials.
 
-If Envoy rejects a client certificate during the TLS handshake, there is no HTTP connection to send a response on. So the handshake has to succeed, and the check moves to the HTTP layer:
+To be usable, E needs session resumption disabled on the listener: `disable_stateless_session_resumption` and `disable_stateful_session_resumption` on the `DownstreamTlsContext`. Both are needed, because TLS 1.2 session-ID resumption is on by default (check E5 `-no_ticket`). These settings are not in the SEFK 2.4.1 CRDs or in the kgateway and SEFK API source.
 
-1. **Gateway** ([gateways/gw.yaml](gateways/gw.yaml)): `spec.tls.frontend` with `mode: AllowInsecureFallback`. The handshake succeeds without a valid client cert (Envoy `trust_chain_verification: ACCEPT_UNTRUSTED`). The Gateway reports `InsecureFrontendValidationMode=True`.
-2. **TrafficPolicy** ([policies/require-valid-client-cert-trafficpolicy.yaml](policies/require-valid-client-cert-trafficpolicy.yaml)), attached to the `https` listener by `sectionName`: RBAC only allows requests where `connection.peer_certificate_valid` is true, and returns a 403 for the rest. This CEL attribute needs Envoy 1.39 or newer. The rule uses `Allow` rather than denying `!connection.peer_certificate_valid`, so it fails closed if the attribute is missing.
-3. **ListenerPolicy** ([policies/mtls-failure-redirect-listenerpolicy.yaml](policies/mtls-failure-redirect-listenerpolicy.yaml)) on the same listener: local-reply mappers turn that RBAC 403 into a 302 to the diary page, with `?reason=no-cert` (`!connection.mtls`) or `?reason=invalid-cert`. The mappers also match `response.code_details` so they only rewrite RBAC denials, not other local 403s.
+### A: optional cert, strictly validated (`strict.example.com`, port 9443)
 
-The diary page is served by nginx on a separate plain HTTP listener (`diary.example.com`) without client cert checks, so the redirect can't loop.
+![A: no certificate](images/diary-no-cert-option-a.png)
+
+1. **Gateway** ([gateways/gw.yaml](gateways/gw.yaml)): the `strict` listener has its own port, so no fallback mode can apply to it. The default frontend validation is `AllowValidOnly`.
+2. **ListenerPolicy** ([policies/option-a/strict-optional-client-cert-listenerpolicy.yaml](policies/option-a/strict-optional-client-cert-listenerpolicy.yaml)): `clientCertificateValidation.mode: Optional` allows a missing cert and rejects an invalid one during the handshake (Envoy `require_client_certificate: false`, default `VERIFY_TRUST_CHAIN`). The same policy maps the RBAC 403 to a 302 with `?reason=no-cert&option=a`.
+3. **TrafficPolicy** ([policies/option-a/require-client-cert-trafficpolicy.yaml](policies/option-a/require-client-cert-trafficpolicy.yaml)): RBAC only allows `connection.mtls` (cert presented). That survives resumption, unlike `peer_certificate_valid`.
+
+Keep A's listener on a port without `AllowInsecureFallback`, and don't overlap its hostname with wildcard listeners on the same port (see the "Security Note" on `clientCertificateValidation` in the ListenerPolicy CRD).
+
+### B: a portal page probes the mTLS host first (`portal.example.com`, port 80)
+
+| ![B: portal](images/portal.png) | ![B: rejected certificate](images/diary-rejected-cert-option-b.png) |
+|---|---|
+
+1. Users open the portal ([apis/diary/portal.html](apis/diary/portal.html)). Its script calls `https://strict.example.com:9443/mtls-check` with `fetch()` (`mode: "cors"`, `credentials: "include"`, `redirect: "manual"`). With credentials included, the browser sends the client cert.
+2. The `/mtls-check` route ([routes/strict-example-com-httproute.yaml](routes/strict-example-com-httproute.yaml)) has a credentialed CORS filter for the portal origin. The CORS headers are also added to the 302 the gateway sends when there is no cert.
+3. The portal reads the result:
+   - 200: cert accepted → go to the app.
+   - redirect: no cert → diary `?reason=no-cert&option=b`.
+   - network error: the TLS handshake was rejected → diary `?reason=rejected-cert&option=b`.
+
+Direct links to `strict.example.com` still behave like A.
 
 ## Installation
 
@@ -30,22 +74,31 @@ cd install
 
 Run the `install/setup.sh` script to setup the environment:
 
-- Generate the certificates in `certs/` (`install/generate-certs.sh`): a trusted CA ("Mutual Trust CA") with a valid client cert, and a rogue CA ("Totally Legit CA") with a client cert the Gateway doesn't trust
+- Generate the certificates in `certs/` (`install/generate-certs.sh`):
+  - a trusted CA ("Mutual Trust CA") with a valid client cert, and an expired client cert (the expired one needs OpenSSL 3.4 or newer)
+  - a rogue CA ("Totally Legit CA") with a client cert the Gateway doesn't trust
 - Create the namespaces, the server certificate secret and the client CA ConfigMap
-- Deploy the Gateway, HTTPBin, the diary page, the HTTPRoutes and the policies
+- Deploy the Gateway, the option A and E policies, HTTPBin, the HTTPRoutes, and the diary and portal pages
 
 ```
 ./setup.sh
 cd ..
 ```
 
-The redirect points to `http://diary.example.com` by default. If the diary listener isn't reachable on port 80, set `DIARY_URL` before running setup, e.g. `DIARY_URL=http://diary.example.com:8080 ./setup.sh`.
+The redirects point to `http://diary.example.com` by default. If port 80 isn't reachable, set `DIARY_URL` before running setup, e.g. `DIARY_URL=http://diary.example.com:8080 ./setup.sh`.
 
 ## Access the Gateway
 
-Make `api.example.com` and `diary.example.com` resolve to the Gateway's address. With `minikube tunnel` that's usually `127.0.0.1`; otherwise use the `EXTERNAL-IP` from `kubectl -n ingress-gw get svc gw`. Example `/etc/hosts` entry:
+| Host | Port | Option |
+|---|---|---|
+| `api.example.com` | 443 | E |
+| `strict.example.com` | 9443 | A, B |
+| `portal.example.com` | 80 | B (entry page) |
+| `diary.example.com` | 80 | redirect target for all options |
+
+Make the hosts resolve to the Gateway's address. With `minikube tunnel` that's usually `127.0.0.1`; otherwise use the `EXTERNAL-IP` from `kubectl -n ingress-gw get svc gw`. Example `/etc/hosts` entry:
 ```
-127.0.0.1 api.example.com diary.example.com
+127.0.0.1 api.example.com strict.example.com portal.example.com diary.example.com
 ```
 
 Run the checks from the repository root:
@@ -53,53 +106,62 @@ Run the checks from the repository root:
 ./curl-request.sh
 ```
 
-Without `/etc/hosts` entries, or on other ports, use `GW_IP`, `HTTPS_PORT` and `HTTP_PORT`. The ports must match the `DIARY_URL` used at setup. Example with the Gateway on `127.0.0.1:8443` and `127.0.0.1:8080`:
+Without `/etc/hosts` entries, or on other ports, use `GW_IP`, `HTTPS_PORT` (E), `STRICT_PORT` (A/B) and `HTTP_PORT`. The HTTP port must match the `DIARY_URL` used at setup. The resumption checks (E5, A4) need OpenSSL rather than LibreSSL; on macOS use `OPENSSL=/opt/homebrew/bin/openssl`. Example with the Gateway on `127.0.0.1` with ports 8443, 9443 and 8080:
 ```
 (cd install && DIARY_URL=http://diary.example.com:8080 ./setup.sh)
-GW_IP=127.0.0.1 HTTPS_PORT=8443 HTTP_PORT=8080 ./curl-request.sh
+GW_IP=127.0.0.1 HTTPS_PORT=8443 HTTP_PORT=8080 OPENSSL=/opt/homebrew/bin/openssl ./curl-request.sh
 ```
 
-Check 5 needs OpenSSL rather than LibreSSL; on macOS use `OPENSSL=/opt/homebrew/bin/openssl`.
-
-Expected output:
+Expected output (default ports):
 ```
-PASS  1. valid client cert         expected 200 , got 200
-PASS  2. no client cert            expected 302 http://diary.example.com/?reason=no-cert, got 302 http://diary.example.com/?reason=no-cert
-PASS  3. rogue client cert         expected 302 http://diary.example.com/?reason=invalid-cert, got 302 http://diary.example.com/?reason=invalid-cert
-PASS  4. diary page                diary page served at http://diary.example.com/?reason=no-cert
-INFO  5. valid cert, tls1_2        first: New, HTTP/1.1 200 | second: Reused, HTTP/1.1 302 reason=invalid-cert
-INFO  5. valid cert, tls1_3        first: New, HTTP/1.1 200 | second: Reused, HTTP/1.1 302 reason=invalid-cert
+== Option E: api.example.com (AllowInsecureFallback + RBAC on peer_certificate_valid)
+PASS  E1. valid client cert              expected 200 , got 200
+PASS  E2. no client cert                 expected 302 http://diary.example.com/?reason=no-cert, got 302 http://diary.example.com/?reason=no-cert
+PASS  E3. rogue client cert              expected 302 http://diary.example.com/?reason=invalid-cert, got 302 http://diary.example.com/?reason=invalid-cert
+PASS  E3b. expired client cert           expected 302 http://diary.example.com/?reason=invalid-cert, got 302 http://diary.example.com/?reason=invalid-cert
+PASS  E4. diary page                     served at http://diary.example.com/?reason=no-cert
+INFO  E5. resumed, valid cert -tls1_3    New, HTTP/1.1 200 | Reused, HTTP/1.1 302 reason=invalid-cert
+INFO  E5. resumed, valid cert -tls1_2    New, HTTP/1.1 200 | Reused, HTTP/1.1 302 reason=invalid-cert
+INFO  E5. resumed, valid cert -tls1_2 -no_ticket New, HTTP/1.1 200 | Reused, HTTP/1.1 302 reason=invalid-cert
+
+== Option A: strict.example.com (optional client cert, strictly validated; RBAC on connection.mtls)
+PASS  A1. valid client cert              expected 200 , got 200
+PASS  A2. no client cert                 expected 302 http://diary.example.com/?reason=no-cert&option=a, got 302 http://diary.example.com/?reason=no-cert&option=a
+PASS  A3. rogue client cert (rejected)   expected 000 , got 000
+PASS  A3b. expired client cert (rejected) expected 000 , got 000
+PASS  A4. resumed, valid cert -tls1_3    New, HTTP/1.1 200 | Reused, HTTP/1.1 200
+PASS  A4. resumed, valid cert -tls1_2    New, HTTP/1.1 200 | Reused, HTTP/1.1 200
+PASS  A4. resumed, valid cert -tls1_2 -no_ticket New, HTTP/1.1 200 | Reused, HTTP/1.1 200
+
+== Option B: portal.example.com probes strict.example.com/mtls-check (credentialed CORS)
+PASS  B1. portal page                    served at http://portal.example.com:80/
+PASS  B2. probe, valid cert              200 with credentialed CORS for http://portal.example.com
 ```
 
-Or by hand:
-```
-curl -v --cacert certs/ca.crt https://api.example.com/get                                                            # 302 to ?reason=no-cert
-curl -v --cacert certs/ca.crt --cert certs/rogue-client.crt --key certs/rogue-client.key https://api.example.com/get  # 302 to ?reason=invalid-cert
-curl -v --cacert certs/ca.crt --cert certs/client.crt --key certs/client.key https://api.example.com/get              # 200
-```
+### In a real browser
 
-### In a browser
-
-Open https://api.example.com/get. The browser sends no client cert, so you land on the "no certificate" diary entry. To get through, import `certs/client.p12` (password: `password`) into your browser or Keychain, and trust `certs/ca.crt` or accept the certificate warning.
-
-## Known limitation: TLS session resumption
-
-Envoy doesn't re-validate the client certificate when a TLS session is resumed, so `connection.peer_certificate_valid` is `false` on a resumed session (see the warning on [`TlsContextMatchOptions.validated`](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/route/v3/route_components.proto#envoy-v3-api-msg-config-route-v3-routematch-tlscontextmatchoptions)). Check 5 shows it: a client with a **valid** cert gets a 200 on a new session and is redirected as `invalid-cert` on a resumed one, on TLS 1.2 and 1.3.
-
-`browser-test.sh` shows the same in a real browser. It runs Chromium in Docker with the valid client cert in its certificate store, loads the API, then forces new connections that resume the TLS session (`chrome://net-internals` socket flush, which keeps the session cache). It needs Docker and the same `GW_IP`, `HTTPS_PORT` and `HTTP_PORT` settings as `curl-request.sh`:
+`browser-test.sh` runs Chromium in Docker four times, once per client identity: valid cert, no cert, rogue cert, expired cert. It walks through E, A and B, and forces resumed TLS sessions with a `chrome://net-internals` socket flush (this keeps the TLS session cache, like an idle timeout or a network change does). It needs Docker and the same overrides as `curl-request.sh`:
 ```
 GW_IP=127.0.0.1 HTTPS_PORT=8443 HTTP_PORT=8080 ./browser-test.sh
 ```
 ```
-PASS  1. first connection (full handshake)         https://api.example.com:8443/get (200)
-PASS  2. same connection                           https://api.example.com:8443/get (200)
-INFO  3. new connection (resumed TLS session)      http://diary.example.com:8080/?reason=invalid-cert (200)
-INFO  4. new connection (resumed TLS session)      http://diary.example.com:8080/?reason=invalid-cert (200)
-PASS  5. fresh browser profile (full handshake)    https://api.example.com:8443/get (200)
+PASS  [valid] E1. first connection (full handshake)          https://api.example.com:8443/get (200)
+PASS  [valid] E2. same connection                            https://api.example.com:8443/get (200)
+INFO  [valid] E3. new connection (resumed TLS session)       http://diary.example.com:8080/?reason=invalid-cert (200)
+INFO  [valid] E4. new connection (resumed TLS session)       http://diary.example.com:8080/?reason=invalid-cert (200)
+PASS  [valid] B1. portal, valid cert -> app                  https://strict.example.com:9443/get
+PASS  [valid] A2. new connection (resumed TLS session)       https://strict.example.com:9443/get (200)
+PASS  [valid] A3. new connection (resumed TLS session)       https://strict.example.com:9443/get (200)
+PASS  [none] B2. portal, no cert -> diary                   http://diary.example.com:8080/?reason=no-cert&option=b
+PASS  [none] A1. direct link, no cert -> diary              http://diary.example.com:8080/?reason=no-cert&option=a (200)
+PASS  [rogue] B3. portal, rogue cert (withheld) -> diary     http://diary.example.com:8080/?reason=no-cert&option=b
+PASS  [rogue] A4. direct link, rogue cert (withheld)         http://diary.example.com:8080/?reason=no-cert&option=a (200)
+PASS  [expired] B4. portal, expired cert (withheld) -> diary   http://diary.example.com:8080/?reason=no-cert&option=b
+PASS  [expired] A5. direct link, expired cert (withheld)       http://diary.example.com:8080/?reason=no-cert&option=a (200)
+PASS  [expired] E5. direct link, expired cert (withheld)       http://diary.example.com:8080/?reason=no-cert (200)
 ```
-A user with a valid certificate is let in, then sent to the error page as soon as the browser opens a new connection, e.g. after an idle timeout or a network change.
 
-Envoy's workaround is to disable session resumption on the listener (`disable_stateless_session_resumption` and `disable_stateful_session_resumption` on the `DownstreamTlsContext`). These settings are not in the SEFK 2.4.1 CRDs or in the kgateway and SEFK API source.
+To try it by hand, open http://portal.example.com/ or https://strict.example.com:9443/get. To get through, import `certs/client.p12` (password: `password`) into your browser or Keychain, and trust `certs/ca.crt` or accept the certificate warning.
 
 ## Versions
 
@@ -110,4 +172,4 @@ Envoy's workaround is to disable session resumption on the listener (`disable_st
 | Kubernetes Gateway API | v1.7.0 |
 | Envoy (proxy `/server_info`) | 1.39.6 |
 
-Built and tested on 2026-11-20 on a kind cluster.
+Built on 2026-11-20 and extended with options A and B on 2026-11-30, tested on a kind cluster.

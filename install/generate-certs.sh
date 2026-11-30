@@ -24,10 +24,19 @@ create_ca ca "Mutual Trust CA"            # Trusted by the Gateway.
 create_ca rogue-ca "Totally Legit CA"     # NOT trusted by the Gateway.
 
 printf "\nGenerate server and client certificates ...\n"
-create_cert server api.example.com ca "subjectAltName=DNS:api.example.com
+create_cert server api.example.com ca "subjectAltName=DNS:api.example.com,DNS:strict.example.com
 extendedKeyUsage=serverAuth"
 create_cert client "valid-client" ca "extendedKeyUsage=clientAuth"
 create_cert rogue-client "rogue-client" rogue-ca "extendedKeyUsage=clientAuth"
+
+# Expired cert from the trusted CA. Browsers only offer certs from the CAs the server asks for,
+# so this (not the rogue cert) is the realistic "invalid certificate" case for a browser. Needs OpenSSL >= 3.4.
+openssl req -newkey rsa:2048 -nodes -keyout expired-client.key -out expired-client.csr -subj "/O=gg-1743/CN=expired-client" 2>/dev/null
+printf 'extendedKeyUsage=clientAuth\n' > expired-client.ext
+openssl x509 -req -in expired-client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out expired-client.crt -extfile expired-client.ext \
+  -not_before 20240101000000Z -not_after 20250101000000Z 2>/dev/null \
+  || printf "WARNING: no expired-client cert (this openssl lacks -not_before/-not_after)\n"
+rm -f expired-client.csr expired-client.ext
 
 # PKCS#12 bundle (password: "password") to import the valid client cert into a browser.
 openssl pkcs12 -export -legacy -in client.crt -inkey client.key -out client.p12 -passout pass:password 2>/dev/null \
