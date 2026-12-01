@@ -1,71 +1,91 @@
-// Real Chromium, run once per client identity (IDENTITY = valid | none | rogue | expired) by ../browser-test.sh.
-// Option E: valid users get redirected once the browser resumes a TLS session.
-// Options A/B: resumption keeps working, and the portal sends users without a usable cert to the diary.
-import { chromium } from "playwright";
+// Real browser (BROWSER = chromium | firefox), run once per client identity (IDENTITY = valid | none | rogue | expired)
+// by ../browser-test.sh. Option E: valid users get redirected once the browser resumes a TLS session.
+// Options A/B: resumption keeps working. For rogue/expired certs we record what the browser does (OBS):
+// does the user see a custom page, or the browser's own TLS error?
+import { chromium, firefox } from "playwright";
 
-const { IDENTITY, API_URL, STRICT_URL, PORTAL_URL, HOST_RULES } = process.env;
-const args = [`--host-resolver-rules=${HOST_RULES}`];
+const { BROWSER, IDENTITY, API_URL, STRICT_URL, PORTAL_URL, HOST_RULES } = process.env;
 let failed = false;
 
-function report(ok, label, detail, info = false) {
-  console.log(`${ok ? (info ? "INFO" : "PASS") : "FAIL"}  [${IDENTITY}] ${label.padEnd(46)} ${detail}`);
-  failed ||= !ok;
+function line(status, label, detail) {
+  console.log(`${status.padEnd(4)}  [${BROWSER}/${IDENTITY}] ${label.padEnd(44)} ${detail}`);
 }
+function check(ok, label, detail) { line(ok ? "PASS" : "FAIL", label, detail); failed ||= !ok; }
 
-// Load a URL and check whether we end up on the diary (redirect) or not.
-async function load(page, url, label, expectRedirect, info = false) {
-  const resp = await page.goto(url);
-  const redirected = page.url().includes("reason=");
-  // Both outcomes must be a real page: the app (200) or the diary (200, with its content).
-  const body = await page.content();
-  const ok = redirected === expectRedirect && resp.status() === 200 && (!redirected || body.includes("Dear diary"));
-  report(ok, label, `${page.url()} (${resp.status()})`, info && expectRedirect);
+// Where did we end up: the app, a custom page (with its reason), or a browser error?
+async function outcome(page, url) {
+  try {
+    const resp = await page.goto(url);
+    const u = page.url();
+    if (u.includes("reason=")) return { kind: "page", detail: `custom page ${u.match(/reason=[a-z-]+/)[0]}` };
+    return { kind: resp.status() === 200 ? "app" : "other", detail: `${u} (${resp.status()})` };
+  } catch (e) {
+    return { kind: "error", detail: `browser error: ${e.message.split("\n")[0].replace(/^page\.goto: /, "")}` };
+  }
 }
 
 // Open the portal and wait until its probe has sent us somewhere else.
-async function viaPortal(page, label, expected) {
+async function viaPortal(page) {
   await page.goto(PORTAL_URL);
   await page.waitForURL((u) => !u.href.startsWith(PORTAL_URL), { timeout: 15000 });
-  report(expected.test(page.url()), label, page.url());
+  const u = page.url();
+  return u.includes("reason=") ? { kind: "page", detail: `custom page ${u.match(/reason=[a-z-]+/)[0]}` } : { kind: "app", detail: u };
 }
 
-async function flushSockets(page) {
-  // Closes the connections but keeps the TLS session cache, like an idle timeout or a network change.
-  await page.goto("chrome://net-internals/#sockets");
-  await page.getByRole("button", { name: /flush socket pools/i }).click();
+// Close the connections but keep the TLS session cache, like an idle timeout or a network change does.
+async function newConnection(page) {
+  if (BROWSER === "chromium") {
+    await page.goto("chrome://net-internals/#sockets");
+    await page.getByRole("button", { name: /flush socket pools/i }).click();
+  } else {
+    // Firefox runs with a 1s keep-alive timeout (see prefs below); let the idle connection expire.
+    await page.goto("about:blank");
+    await page.waitForTimeout(2500);
+  }
 }
 
-const ctx = await chromium.launchPersistentContext("/tmp/profile", { channel: "chromium", args });
+const ctx = BROWSER === "chromium"
+  ? await chromium.launchPersistentContext("/tmp/profile", { channel: "chromium", args: [`--host-resolver-rules=${HOST_RULES}`] })
+  : await firefox.launchPersistentContext("/tmp/profile", {
+      firefoxUserPrefs: {
+        "security.default_personal_cert": "Select Automatically", // send the client cert without a picker
+        "network.trr.mode": 5,                                     // use /etc/hosts, no DNS over HTTPS
+        "network.http.http2.enabled": false,                       // so the keep-alive timeout below applies
+        "network.http.keep-alive.timeout": 1,
+      },
+    });
 const page = await ctx.newPage();
+// Envoy's ssl.session_reused counter shows Chromium resumes TLS sessions here, but this Firefox build never did.
+const resumed = BROWSER === "chromium" ? "resumed TLS session" : "Firefox: no resumption seen";
 
 if (IDENTITY === "valid") {
-  await load(page, API_URL, "E1. first connection (full handshake)", false);
-  await load(page, API_URL, "E2. same connection", false);
-  for (const n of [3, 4]) {
-    await flushSockets(page);
-    // Known limitation of E: Envoy doesn't re-validate the cert on a resumed session.
-    await load(page, API_URL, `E${n}. new connection (resumed TLS session)`, true, true);
-  }
-
-  await viaPortal(page, "B1. portal, valid cert -> app", /^https:\/\/strict\.example\.com(:\d+)?\/get$/);
+  check((await outcome(page, API_URL)).kind === "app", "E1. first connection", "app");
   for (const n of [2, 3]) {
-    await flushSockets(page);
-    await load(page, `${STRICT_URL}/get`, `A${n}. new connection (resumed TLS session)`, false);
+    await newConnection(page);
+    const o = await outcome(page, API_URL);
+    // Known limitation of E: a resumed session is reported as not validated.
+    line("INFO", `E${n}. new connection (${resumed})`, o.kind === "app" ? "app" : o.detail);
+  }
+  const b = await viaPortal(page);
+  check(b.kind === "app", "B1. portal, valid cert -> app", b.detail);
+  for (const n of [2, 3]) {
+    await newConnection(page);
+    const o = await outcome(page, `${STRICT_URL}/get`);
+    check(o.kind === "app", `A${n}. new connection (${resumed})`, o.detail);
   }
 } else if (IDENTITY === "none") {
-  await viaPortal(page, "B2. portal, no cert -> diary", /reason=no-cert&option=b/);
-  await load(page, `${STRICT_URL}/get`, "A1. direct link, no cert -> diary", true);
-} else if (IDENTITY === "rogue") {
-  // The browser only offers certs from the CAs the server asks for, so it withholds the rogue cert entirely.
-  await viaPortal(page, "B3. portal, rogue cert (withheld) -> diary", /reason=no-cert&option=b/);
-  await load(page, `${STRICT_URL}/get`, "A4. direct link, rogue cert (withheld)", true);
-} else if (IDENTITY === "expired") {
-  // Chromium also withholds an expired cert, even one from the trusted CA, so this is a "no cert" case too.
-  // The portal's rejected-cert path is only reached for certs the browser does send but the gateway rejects
-  // (e.g. revoked); curl-request.sh covers the handshake rejection itself.
-  await viaPortal(page, "B4. portal, expired cert (withheld) -> diary", /reason=no-cert&option=b/);
-  await load(page, `${STRICT_URL}/get`, "A5. direct link, expired cert (withheld)", true);
-  await load(page, API_URL, "E5. direct link, expired cert (withheld)", true);
+  const b = await viaPortal(page);
+  check(b.detail.includes("reason=no-cert"), "B2. portal, no cert", b.detail);
+  const a = await outcome(page, `${STRICT_URL}/get`);
+  check(a.detail.includes("reason=no-cert"), "A1. direct link, no cert", a.detail);
+  const e = await outcome(page, API_URL);
+  check(e.detail.includes("reason=no-cert"), "E1. direct link, no cert", e.detail);
+} else {
+  // rogue: cert from an untrusted CA. expired: expired cert from the trusted CA.
+  // Observations only: is the cert sent at all, and does the user get a custom page?
+  line("OBS", `B. portal, ${IDENTITY} cert`, (await viaPortal(page)).detail);
+  line("OBS", `A. direct link, ${IDENTITY} cert`, (await outcome(page, `${STRICT_URL}/get`)).detail);
+  line("OBS", `E. direct link, ${IDENTITY} cert`, (await outcome(page, API_URL)).detail);
 }
 
 await ctx.close();

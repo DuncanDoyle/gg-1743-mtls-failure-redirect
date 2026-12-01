@@ -21,9 +21,9 @@ Envoy doesn't re-validate a client certificate when a TLS session is resumed ([e
 
 What the tests here show:
 
-- **E** works for new connections, but a valid user is redirected as soon as the browser resumes a TLS session (checks E5, browser E3/E4).
-- **A** keeps valid users at 200 on resumed sessions, on all three resumption paths: TLS 1.3 ticket, TLS 1.2 ticket and TLS 1.2 session ID (checks A4, browser A2/A3). This works because on this listener an invalid cert never gets a TLS session. So "presented" can only mean "validated".
-- **Browsers don't send certs that would fail.** Chromium only offers client certs issued by a CA the server asks for, and withholds expired ones. Both the rogue cert and the expired cert from the trusted CA end up as "no certificate" in A, B and E (browser B3/B4). So a browser only hits A's "TLS error" gap with a cert it does send that still fails validation, e.g. a revoked cert. Firefox, Safari and Chrome on macOS were not tested.
+- **E** works for new connections, but a valid user is redirected as soon as the browser resumes a TLS session (checks E5, Chromium E2/E3).
+- **A** keeps valid users at 200 on resumed sessions, on all three resumption paths: TLS 1.3 ticket, TLS 1.2 ticket and TLS 1.2 session ID (checks A4, Chromium A2/A3). This works because on this listener an invalid cert never gets a TLS session. So "presented" can only mean "validated".
+- **Browsers don't send certs that would fail.** Chromium and Firefox only offer client certs issued by a CA the server asks for, and withhold expired ones. Both the rogue cert and the expired cert from the trusted CA end up as "no certificate", and get the custom page, in A, B and E. So a browser only hits A's "TLS error" gap with a cert it does send that still fails validation, e.g. a revoked cert. Tested on Linux with each browser's NSS certificate store; Safari, and Chrome on macOS or Windows (OS certificate stores, smart cards), were not tested.
 
 ## How the implemented options work
 
@@ -143,26 +143,48 @@ PASS  B2. probe, valid cert              204 with credentialed CORS for http://p
 
 ### In a real browser
 
-`browser-test.sh` runs Chromium in Docker four times, once per client identity: valid cert, no cert, rogue cert, expired cert. It walks through E, A and B, and forces resumed TLS sessions with a `chrome://net-internals` socket flush (this keeps the TLS session cache, like an idle timeout or a network change does). It needs Docker and the same overrides as `curl-request.sh`:
+`browser-test.sh` runs Chromium 131 and Firefox 132 (the Playwright 1.49.1 builds) in Docker, once per client identity: valid cert, no cert, rogue cert (untrusted CA), expired cert (trusted CA). The client cert sits in the browser's own NSS certificate store, and each browser auto-selects it: a `AutoSelectCertificateForUrls` policy in Chromium, `security.default_personal_cert` in Firefox. It walks through E, A and B. For rogue and expired certs it records what the user sees (`OBS`). It needs Docker and the same overrides as `curl-request.sh`; `BROWSERS="chromium"` runs one browser only:
 ```
 GW_IP=127.0.0.1 HTTPS_PORT=8443 HTTP_PORT=8080 ./browser-test.sh
 ```
 ```
-PASS  [valid] E1. first connection (full handshake)          https://api.example.com:8443/get (200)
-PASS  [valid] E2. same connection                            https://api.example.com:8443/get (200)
-INFO  [valid] E3. new connection (resumed TLS session)       http://diary.example.com:8080/?reason=invalid-cert (200)
-INFO  [valid] E4. new connection (resumed TLS session)       http://diary.example.com:8080/?reason=invalid-cert (200)
-PASS  [valid] B1. portal, valid cert -> app                  https://strict.example.com:9443/get
-PASS  [valid] A2. new connection (resumed TLS session)       https://strict.example.com:9443/get (200)
-PASS  [valid] A3. new connection (resumed TLS session)       https://strict.example.com:9443/get (200)
-PASS  [none] B2. portal, no cert -> diary                   http://diary.example.com:8080/?reason=no-cert&option=b
-PASS  [none] A1. direct link, no cert -> diary              http://diary.example.com:8080/?reason=no-cert&option=a (200)
-PASS  [rogue] B3. portal, rogue cert (withheld) -> diary     http://diary.example.com:8080/?reason=no-cert&option=b
-PASS  [rogue] A4. direct link, rogue cert (withheld)         http://diary.example.com:8080/?reason=no-cert&option=a (200)
-PASS  [expired] B4. portal, expired cert (withheld) -> diary   http://diary.example.com:8080/?reason=no-cert&option=b
-PASS  [expired] A5. direct link, expired cert (withheld)       http://diary.example.com:8080/?reason=no-cert&option=a (200)
-PASS  [expired] E5. direct link, expired cert (withheld)       http://diary.example.com:8080/?reason=no-cert (200)
+PASS  [chromium/valid] E1. first connection                         app
+INFO  [chromium/valid] E2. new connection (resumed TLS session)     custom page reason=invalid-cert
+INFO  [chromium/valid] E3. new connection (resumed TLS session)     custom page reason=invalid-cert
+PASS  [chromium/valid] B1. portal, valid cert -> app                https://strict.example.com:9443/get
+PASS  [chromium/valid] A2. new connection (resumed TLS session)     https://strict.example.com:9443/get (200)
+PASS  [chromium/valid] A3. new connection (resumed TLS session)     https://strict.example.com:9443/get (200)
+PASS  [chromium/none] B2. portal, no cert                          custom page reason=no-cert
+PASS  [chromium/none] A1. direct link, no cert                     custom page reason=no-cert
+PASS  [chromium/none] E1. direct link, no cert                     custom page reason=no-cert
+OBS   [chromium/rogue] B. portal, rogue cert                        custom page reason=no-cert
+OBS   [chromium/rogue] A. direct link, rogue cert                   custom page reason=no-cert
+OBS   [chromium/rogue] E. direct link, rogue cert                   custom page reason=no-cert
+OBS   [chromium/expired] B. portal, expired cert                      custom page reason=no-cert
+OBS   [chromium/expired] A. direct link, expired cert                 custom page reason=no-cert
+OBS   [chromium/expired] E. direct link, expired cert                 custom page reason=no-cert
+PASS  [firefox/valid] E1. first connection                         app
+INFO  [firefox/valid] E2. new connection (Firefox: no resumption seen) app
+INFO  [firefox/valid] E3. new connection (Firefox: no resumption seen) app
+PASS  [firefox/valid] B1. portal, valid cert -> app                https://strict.example.com:9443/get
+PASS  [firefox/valid] A2. new connection (Firefox: no resumption seen) https://strict.example.com:9443/get (200)
+PASS  [firefox/valid] A3. new connection (Firefox: no resumption seen) https://strict.example.com:9443/get (200)
+PASS  [firefox/none] B2. portal, no cert                          custom page reason=no-cert
+PASS  [firefox/none] A1. direct link, no cert                     custom page reason=no-cert
+PASS  [firefox/none] E1. direct link, no cert                     custom page reason=no-cert
+OBS   [firefox/rogue] B. portal, rogue cert                        custom page reason=no-cert
+OBS   [firefox/rogue] A. direct link, rogue cert                   custom page reason=no-cert
+OBS   [firefox/rogue] E. direct link, rogue cert                   custom page reason=no-cert
+OBS   [firefox/expired] B. portal, expired cert                      custom page reason=no-cert
+OBS   [firefox/expired] A. direct link, expired cert                 custom page reason=no-cert
+OBS   [firefox/expired] E. direct link, expired cert                 custom page reason=no-cert
 ```
+
+What this shows:
+
+- **Neither browser sends a cert from an untrusted CA, or an expired cert from the trusted CA.** Envoy sees no cert, so all options show the custom page. This matches Envoy's `ssl.no_certificate` counter.
+- **Firefox never resumed a TLS session against these listeners.** During a Firefox run, Envoy's `ssl.handshake` counter went up by 16 and `ssl.session_reused` by 0, for every identity. So E's resumption problem didn't show in Firefox. Chromium resumes, and hits it. The cause in Firefox wasn't investigated (every listener here asks for a client cert). The Firefox A2/A3 checks therefore show working new connections, not resumed ones.
+- **WebKit/Safari is not covered.** Playwright's WebKit on Linux has no client-cert store, and its `clientCertificates` option goes through a Playwright proxy, not the browser's TLS stack. Safari on macOS, and Chrome on macOS or Windows (OS certificate stores, smart cards), need a manual test.
 
 To try it by hand, open http://portal.example.com/ or https://strict.example.com:9443/get. To get through, import `certs/client.p12` (password: `password`) into your browser or Keychain, and trust `certs/ca.crt` or accept the certificate warning.
 
